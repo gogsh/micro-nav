@@ -1,4 +1,4 @@
-import { FC, useLayoutEffect } from "react";
+import { type FC, useLayoutEffect } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { useIsChatPath } from "hooks/useIsChatPath";

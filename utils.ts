@@ -11,11 +11,13 @@ type Entry = { steps: number; slot: number };
 type Gesture = { event: Event; clicked: number; link?: string };
 type Transfer = Entry & { from: string; sent: number; backAt: number; clicked: number; link: string };
 
-const valid = (n: number) => Number.isSafeInteger(n) && n >= 0;
+const valid = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
 
-function marked(state: object | null, entry: Entry) {
-  const proto = Object.getPrototypeOf(state ?? {});
-  return proto === Object.prototype || proto === null ? { ...state, [MARK]: entry } : state;
+function marked(state: unknown, entry: Entry) {
+  const data = state ?? {};
+  if (typeof data !== "object") return data;
+  const proto: unknown = Object.getPrototypeOf(data);
+  return proto === Object.prototype || proto === null ? { ...data, [MARK]: entry } : data;
 }
 
 function pushSteps(steps: number, from: string, to: string, user: boolean) {
@@ -23,21 +25,28 @@ function pushSteps(steps: number, from: string, to: string, user: boolean) {
   return steps > 0 || user ? 1 : 0; // Стартовые редиректы остаются в корне.
 }
 
-// Одноразовая передача между документами. Внутри SPA хватает history.state.
+// Одноразовая передача между документами. Внутри SPA хватает window.history.state.
 function transfer(data?: Transfer): Transfer | undefined {
   try {
     if (data) {
-      sessionStorage.setItem(TRANSFER, JSON.stringify(data));
-      return;
+      window.sessionStorage.setItem(TRANSFER, JSON.stringify(data));
+      return undefined;
     }
-    const raw = sessionStorage.getItem(TRANSFER);
-    if (!raw) return;
-    sessionStorage.removeItem(TRANSFER);
-    const prev: Transfer = JSON.parse(raw);
-    if (!valid(prev.steps) || !valid(prev.slot) || typeof prev.from !== "string") return;
-    if (!valid(prev.sent) || Math.abs(Date.now() - prev.sent) > 60_000) return;
-    if (!valid(prev.backAt) || prev.backAt > Date.now()) prev.backAt = 0;
-    return prev;
+    const raw = window.sessionStorage.getItem(TRANSFER);
+    if (!raw) return undefined;
+    window.sessionStorage.removeItem(TRANSFER);
+    const prev = JSON.parse(raw) as Partial<Transfer> | null;
+    if (!prev || !valid(prev.steps) || !valid(prev.slot) || typeof prev.from !== "string") return undefined;
+    if (!valid(prev.sent) || Math.abs(Date.now() - prev.sent) > 60_000) return undefined;
+    return {
+      steps: prev.steps,
+      slot: prev.slot,
+      from: prev.from,
+      sent: prev.sent,
+      backAt: valid(prev.backAt) && prev.backAt <= Date.now() ? prev.backAt : 0,
+      clicked: valid(prev.clicked) ? prev.clicked : 0,
+      link: typeof prev.link === "string" ? prev.link : "",
+    };
   } catch {
     return undefined; // Хранилище может быть отключено.
   }
@@ -45,18 +54,17 @@ function transfer(data?: Transfer): Transfer | undefined {
 
 function initialSteps(prev?: Transfer) {
   if (!prev) return 0;
-  const to = location.pathname;
-  const nav = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
-  const type = nav?.type ?? performance.navigation?.type;
-  if (type === "reload" || type === 1) return prev.from === to ? prev.steps : 0;
-  if (type !== "navigate" && type !== 0) return 0;
+  const to = window.location.pathname;
+  const nav = window.performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
+  if (nav?.type === "reload") return prev.from === to ? prev.steps : 0;
+  if (nav && nav.type !== "navigate") return 0;
 
-  const delay = performance.timeOrigin - prev.clicked;
+  const delay = window.performance.timeOrigin - prev.clicked;
   const link = prev.link === to && Math.abs(delay) < 10_000;
   if (!link) {
     const ref = document.referrer && new URL(document.referrer);
-    if (!ref || ref.origin !== location.origin || ref.pathname !== prev.from) return 0;
-    if (history.length === prev.slot + 1) return prev.steps; // location.replace
+    if (!ref || ref.origin !== window.location.origin || ref.pathname !== prev.from) return 0;
+    if (window.history.length === prev.slot + 1) return prev.steps; // window.location.replace
   }
   return pushSteps(prev.steps, prev.from, to, link || (delay >= -50 && delay < 1000));
 }
@@ -65,9 +73,11 @@ function initialSteps(prev?: Transfer) {
 let blockedUntil = 0;
 let backAt = 0;
 
-export const goBack = () => history.back();
+export function goBack(): void {
+  window.history.back();
+}
 
-export async function closeWebview() {
+export async function closeWebview(): Promise<boolean> {
   try {
     const result: unknown = await invoke("/core/webview/close");
     return result !== false;
@@ -79,24 +89,26 @@ export async function closeWebview() {
 function install() {
   const controller = new AbortController();
   const { signal } = controller;
-  const replace = history.replaceState.bind(history);
+  const replace = window.history.replaceState.bind(window.history);
   const prev = transfer();
   if (prev?.backAt) blockedUntil = prev.backAt + TAP_GAP;
   let gesture: Gesture | undefined;
-  let path = location.pathname;
-  let entry = restore(initialSteps(prev));
+  let path = window.location.pathname;
 
   function restore(steps: number): Entry {
-    const saved = history.state?.[MARK];
-    if (saved && valid(saved.steps) && valid(saved.slot)) return saved;
-    const current = { steps, slot: history.length - 1 };
+    const state = window.history.state as Record<string, unknown> | null;
+    const saved = state?.[MARK] as Partial<Entry> | undefined;
+    if (saved && valid(saved.steps) && valid(saved.slot)) return { steps: saved.steps, slot: saved.slot };
+    const current = { steps, slot: window.history.length - 1 };
     try {
-      replace(marked(history.state, current), "");
+      replace(marked(state, current), "");
     } catch {
       // При отказе записи остаётся позиция в памяти.
     }
     return current;
   }
+
+  let entry = restore(initialSteps(prev));
 
   function remember(event: Event) {
     const target = event.target;
@@ -106,59 +118,72 @@ function install() {
     if (event.type !== "click" || !(event instanceof MouseEvent)) return;
     if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     gesture.clicked = Date.now();
-    const a = target.closest<HTMLAnchorElement>("a[href]:not([download])");
-    if (a?.origin === location.origin && (!a.target || a.target === "_self")) gesture.link = a.pathname;
+    const anchor = target.closest<HTMLAnchorElement>("a[href]:not([download])");
+    if (anchor?.origin === window.location.origin && (!anchor.target || anchor.target === "_self")) {
+      gesture.link = anchor.pathname;
+    }
   }
 
   // Reach может сообщать PUSH и для replace. Учитываем фактический вызов браузера.
-  for (const name of ["pushState", "replaceState"] as const) {
-    const original = history[name];
-    const descriptor = Object.getOwnPropertyDescriptor(history, name);
-    const wrapped: typeof original = function (this: History, data, title, url) {
-      if (signal.aborted || this !== history) return original.call(this, data, title, url);
+  function observe(method: "pushState" | "replaceState") {
+    const original = window.history[method];
+    const descriptor = Object.getOwnPropertyDescriptor(window.history, method);
+    const wrapped: typeof original = function wrap(this: History, data: unknown, title, url) {
+      if (signal.aborted || this !== window.history) {
+        original.call(this, data, title, url);
+        return;
+      }
       let next = entry;
-      if (name === "pushState") {
-        const to = url ? new URL(String(url), document.baseURI).pathname : path;
+      if (method === "pushState") {
+        const to = url ? new URL(url, document.baseURI).pathname : path;
         const direct = !!gesture && gesture.event.eventPhase !== Event.NONE;
         const link = gesture?.link === to && Date.now() - gesture.clicked < 10_000;
         next = { steps: pushSteps(entry.steps, path, to, direct || link), slot: entry.slot + 1 };
       }
       original.call(this, marked(data, next), title, url);
       entry = next;
-      path = location.pathname;
-      if (name === "pushState") gesture = undefined;
+      path = window.location.pathname;
+      if (method === "pushState") gesture = undefined;
     };
-    if (!Reflect.set(history, name, wrapped)) continue;
+    if (!Reflect.set(window.history, method, wrapped)) return;
     signal.addEventListener("abort", () => {
-      if (history[name] !== wrapped) return;
-      if (descriptor) Object.defineProperty(history, name, descriptor);
-      else Reflect.deleteProperty(history, name);
+      if (window.history[method] !== wrapped) return;
+      if (descriptor) Object.defineProperty(window.history, method, descriptor);
+      else Reflect.deleteProperty(window.history, method);
     });
   }
 
-  for (const type of ["click", "pointerup", "touchend", "keydown"]) {
+  observe("pushState");
+  observe("replaceState");
+  ["click", "pointerup", "touchend", "keydown"].forEach((type) => {
     window.addEventListener(type, remember, { capture: true, signal });
-  }
-  window.addEventListener("popstate", () => {
-    entry = restore(path === location.pathname && entry.steps ? entry.steps + 1 : 0);
-    path = location.pathname;
+  });
+
+  function onPop() {
+    entry = restore(path === window.location.pathname && entry.steps ? entry.steps + 1 : 0);
+    path = window.location.pathname;
     gesture = undefined;
     if (backAt) blockedUntil = backAt + TAP_GAP;
     backAt = 0;
-  }, { capture: true, signal });
+  }
 
-  window.addEventListener("pagehide", () => {
+  function onHide() {
     const link = gesture?.event.defaultPrevented ? "" : (gesture?.link ?? "");
     transfer({ ...entry, from: path, sent: Date.now(), backAt, clicked: gesture?.clicked ?? 0, link });
     gesture = undefined;
-  }, { signal });
-  window.addEventListener("pageshow", (event) => {
+  }
+
+  function onShow(event: PageTransitionEvent) {
     if (!event.persisted) return;
     blockedUntil = (transfer()?.backAt ?? 0) + TAP_GAP;
     backAt = 0;
     entry = restore(entry.steps);
-    path = location.pathname;
-  }, { signal });
+    path = window.location.pathname;
+  }
+
+  window.addEventListener("popstate", onPop, { capture: true, signal });
+  window.addEventListener("pagehide", onHide, { signal });
+  window.addEventListener("pageshow", onShow, { signal });
 
   async function click() {
     const now = Date.now();
@@ -167,27 +192,29 @@ function install() {
     const until = now + RETRY_AFTER;
     blockedUntil = until;
     const { steps } = entry;
-    if (steps > 0 && steps < history.length) {
+    if (steps > 0 && steps < window.history.length) {
       backAt = now;
       try {
-        return steps === 1 ? goBack() : history.go(-steps);
+        if (steps === 1) goBack();
+        else window.history.go(-steps);
+        return;
       } catch {
         backAt = 0;
       }
     } else if (await closeWebview()) return;
     if (blockedUntil === until) blockedUntil = 0;
   }
-  return { click, dispose: () => controller.abort() };
+  return { click, controller };
 }
 
 let active: ReturnType<typeof install> | undefined;
 const clients = new Set<() => void>();
 
-export function trackNavigation() {
+export function trackNavigation(): () => void {
   active ??= install();
   const unsubscribe = () => {
     if (clients.delete(unsubscribe) && !clients.size) {
-      active?.dispose();
+      active?.controller.abort();
       active = undefined;
     }
   };
@@ -195,6 +222,6 @@ export function trackNavigation() {
   return unsubscribe;
 }
 
-export function handleNavigationClick() {
+export function handleNavigationClick(): void {
   void active?.click();
 }
